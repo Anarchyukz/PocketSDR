@@ -37,6 +37,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var usbManager: UsbManager
     private var activeConnection: UsbDeviceConnection? = null
     private var activeInterface: UsbInterface? = null
+    private var activeTransport: RtlUsbTransport? = null
     private var usbStatus by androidx.compose.runtime.mutableStateOf("Looking for RTL-SDR devices")
     private var deviceName by androidx.compose.runtime.mutableStateOf("No SDR connected")
 
@@ -135,21 +136,31 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        val fd = connection.fileDescriptor
-        if (fd < 0) {
+        if (connection.fileDescriptor < 0) {
             connection.releaseInterface(usbInterface)
             connection.close()
             usbStatus = "USB connection returned an invalid file descriptor"
             return
         }
 
+        val transport = RtlUsbTransport(connection, usbInterface)
+        if (!transport.hasBulkInput) {
+            connection.releaseInterface(usbInterface)
+            connection.close()
+            usbStatus = "USB interface has no bulk input endpoint"
+            return
+        }
+
         activeConnection = connection
         activeInterface = usbInterface
+        activeTransport = transport
         deviceName = device.productName ?: "RTL-SDR compatible receiver"
-        usbStatus = "USB interface open — ready for native RTL-SDR driver"
+        usbStatus = "USB transport ready — RTL-SDR chipset initialisation is next"
     }
 
     private fun closeDevice() {
+        activeTransport?.close()
+        activeTransport = null
         activeConnection?.let { connection ->
             activeInterface?.let { usbInterface ->
                 try { connection.releaseInterface(usbInterface) } catch (_: Exception) {}
@@ -208,7 +219,7 @@ private fun PocketSdrScreen(usbStatus: String, deviceName: String, onRefresh: ()
                 Card(colors = CardDefaults.cardColors(containerColor = panel), shape = RoundedCornerShape(18.dp)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("RECEIVER CONTROLS", color = cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                        Text("USB access is established. Native tuning, IQ capture and live DSP are the next development stage.", color = Color(0xFFABB9C9), fontSize = 13.sp)
+                        Text("USB bulk transport is ready. Tuner initialisation, frequency control and IQ streaming are still to be connected.", color = Color(0xFFABB9C9), fontSize = 13.sp)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf("AM", "NFM", "WFM", "USB").forEach {
                                 AssistChip(onClick = {}, label = { Text(it) }, enabled = false)
@@ -217,7 +228,7 @@ private fun PocketSdrScreen(usbStatus: String, deviceName: String, onRefresh: ()
                     }
                 }
                 Spacer(Modifier.weight(1f))
-                Text("POCKETSDR  •  USB DRIVER INTEGRATION", color = Color(0xFF64748B), fontSize = 10.sp, letterSpacing = 1.sp)
+                Text("POCKETSDR  •  RTL-SDR TRANSPORT", color = Color(0xFF64748B), fontSize = 10.sp, letterSpacing = 1.sp)
             }
         }
     }
