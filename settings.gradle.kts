@@ -7,6 +7,6 @@ dependencyResolutionManagement {
     repositories { google(); mavenCentral() }
 }
 rootProject.name = "PocketSDR"
-include(":app", ":rtlSdrDriver", ":sdrDriverTools")
+include(":app", ":rtlSdrDriver", ":sdrdrivertools")
 project(":rtlSdrDriver").projectDir = file("third_party/rtl_tcp_andro/rtlsdr")
-project(":sdrDriverTools").projectDir = file("third_party/rtl_tcp_andro/sdrdrivertools")
+project(":sdrdrivertools").projectDir = file("third_party/rtl_tcp_andro/sdrdrivertools")
