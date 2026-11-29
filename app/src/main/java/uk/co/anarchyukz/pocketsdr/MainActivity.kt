@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
@@ -35,6 +36,7 @@ private val RTL_SDR_PRODUCT_IDS = setOf(0x2832, 0x2838, 0x2831, 0x2833, 0x2837, 
 class MainActivity : ComponentActivity() {
     private lateinit var usbManager: UsbManager
     private var activeConnection: UsbDeviceConnection? = null
+    private var activeInterface: UsbInterface? = null
     private var usbStatus by androidx.compose.runtime.mutableStateOf("Looking for RTL-SDR devices")
     private var deviceName by androidx.compose.runtime.mutableStateOf("No SDR connected")
 
@@ -142,19 +144,20 @@ class MainActivity : ComponentActivity() {
         }
 
         activeConnection = connection
+        activeInterface = usbInterface
         deviceName = device.productName ?: "RTL-SDR compatible receiver"
         usbStatus = "USB interface open — ready for native RTL-SDR driver"
     }
 
     private fun closeDevice() {
         activeConnection?.let { connection ->
-            try {
-                connection.releaseInterface(connection.device.getInterface(0))
-            } catch (_: Exception) {
+            activeInterface?.let { usbInterface ->
+                try { connection.releaseInterface(usbInterface) } catch (_: Exception) {}
             }
             connection.close()
         }
         activeConnection = null
+        activeInterface = null
     }
 
     override fun onDestroy() {
