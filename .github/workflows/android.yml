@@ -23,7 +23,10 @@ jobs:
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses >/dev/null
-          "$SDKMANAGER" "platforms;android-37" "ndk;27.2.12479018" "cmake;3.22.1"
+          "$SDKMANAGER" "platforms;android-35" "ndk;27.2.12479018" "cmake;3.22.1"
+      - name: Align upstream driver SDK with app SDK
+        run: |
+          sed -i 's/compileSdk 37/compileSdk 35/; s/targetSdk 37/targetSdk 35/' third_party/rtl_tcp_andro/rtlsdr/build.gradle third_party/rtl_tcp_andro/sdrdrivertools/build.gradle
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
