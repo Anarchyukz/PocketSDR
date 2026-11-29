@@ -20,7 +20,10 @@ jobs:
           distribution: temurin
           java-version: "17"
       - name: Install Android native build components
-        run: sdkmanager "platforms;android-37" "ndk;27.2.12479018" "cmake;3.22.1"
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null
+          "$SDKMANAGER" "platforms;android-37" "ndk;27.2.12479018" "cmake;3.22.1"
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
