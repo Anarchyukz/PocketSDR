@@ -6,18 +6,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material3.*
-import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -28,21 +28,33 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 private const val ACTION_USB_PERMISSION = "uk.co.anarchyukz.pocketsdr.USB_PERMISSION"
+private const val REALTEK_VENDOR_ID = 0x0BDA
+private val RTL_SDR_PRODUCT_IDS = setOf(0x2832, 0x2838, 0x2831, 0x2833, 0x2837, 0x2848)
 
 class MainActivity : ComponentActivity() {
     private lateinit var usbManager: UsbManager
-    private var usbStatus by mutableStateOf("Looking for RTL-SDR devices")
-    private var deviceName by mutableStateOf("No SDR connected")
+    private var activeConnection: UsbDeviceConnection? = null
+    private var usbStatus by androidx.compose.runtime.mutableStateOf("Looking for RTL-SDR devices")
+    private var deviceName by androidx.compose.runtime.mutableStateOf("No SDR connected")
 
-    private val permissionReceiver = object : BroadcastReceiver() {
+    private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == ACTION_USB_PERMISSION) {
-                val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
-                if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) && device != null) {
-                    usbStatus = "USB permission granted"
-                    deviceName = device.productName ?: "RTL-SDR USB device"
-                } else {
-                    usbStatus = "USB permission denied"
+            when (intent.action) {
+                ACTION_USB_PERMISSION -> {
+                    val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
+                    if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) && device != null) {
+                        openDevice(device)
+                    } else {
+                        usbStatus = "USB permission denied"
+                    }
+                }
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
+                    if (device != null && isRtlSdr(device)) {
+                        closeDevice()
+                        usbStatus = "SDR disconnected"
+                        deviceName = "No SDR connected"
+                    }
                 }
             }
         }
@@ -51,8 +63,18 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         usbManager = getSystemService(USB_SERVICE) as UsbManager
-        registerReceiver(permissionReceiver, IntentFilter(ACTION_USB_PERMISSION), RECEIVER_NOT_EXPORTED)
-        refreshDevices()
+
+        val filter = IntentFilter().apply {
+            addAction(ACTION_USB_PERMISSION)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(usbReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(usbReceiver, filter)
+        }
+
         setContent {
             PocketSdrScreen(
                 usbStatus = usbStatus,
@@ -60,31 +82,83 @@ class MainActivity : ComponentActivity() {
                 onRefresh = { refreshDevices() }
             )
         }
+        refreshDevices()
     }
 
+    private fun isRtlSdr(device: UsbDevice): Boolean =
+        device.vendorId == REALTEK_VENDOR_ID && device.productId in RTL_SDR_PRODUCT_IDS
+
     private fun refreshDevices() {
-        val devices = usbManager.deviceList.values
-        val rtl = devices.firstOrNull { it.vendorId == 0x0bda || it.productId == 0x2838 }
+        val rtl = usbManager.deviceList.values.firstOrNull { isRtlSdr(it) }
         if (rtl == null) {
-            usbStatus = if (devices.isEmpty()) "No USB SDR detected" else "${devices.size} USB device(s) found — no RTL-SDR identified"
+            closeDevice()
+            usbStatus = "No RTL-SDR detected"
             deviceName = "Connect your Nano 3 using USB-C OTG"
             return
         }
-        deviceName = rtl.productName ?: "RTL-SDR compatible device"
+
+        deviceName = rtl.productName ?: "RTL-SDR compatible receiver"
         if (usbManager.hasPermission(rtl)) {
-            usbStatus = "Device connected — permission already granted"
+            openDevice(rtl)
         } else {
             usbStatus = "RTL-SDR detected — requesting USB permission"
-            val intent = PendingIntent.getBroadcast(
-                this, 0, Intent(ACTION_USB_PERMISSION).setPackage(packageName),
+            val permissionIntent = PendingIntent.getBroadcast(
+                this,
+                0,
+                Intent(ACTION_USB_PERMISSION).setPackage(packageName),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
             )
-            usbManager.requestPermission(rtl, intent)
+            usbManager.requestPermission(rtl, permissionIntent)
         }
     }
 
+    private fun openDevice(device: UsbDevice) {
+        closeDevice()
+        if (device.interfaceCount == 0) {
+            usbStatus = "Device has no USB interface"
+            return
+        }
+
+        val connection = usbManager.openDevice(device)
+        if (connection == null) {
+            usbStatus = "Android could not open the USB device"
+            return
+        }
+
+        val usbInterface = device.getInterface(0)
+        if (!connection.claimInterface(usbInterface, true)) {
+            connection.close()
+            usbStatus = "Could not claim RTL-SDR USB interface"
+            return
+        }
+
+        val fd = connection.fileDescriptor
+        if (fd < 0) {
+            connection.releaseInterface(usbInterface)
+            connection.close()
+            usbStatus = "USB connection returned an invalid file descriptor"
+            return
+        }
+
+        activeConnection = connection
+        deviceName = device.productName ?: "RTL-SDR compatible receiver"
+        usbStatus = "USB interface open — ready for native RTL-SDR driver"
+    }
+
+    private fun closeDevice() {
+        activeConnection?.let { connection ->
+            try {
+                connection.releaseInterface(connection.device.getInterface(0))
+            } catch (_: Exception) {
+            }
+            connection.close()
+        }
+        activeConnection = null
+    }
+
     override fun onDestroy() {
-        unregisterReceiver(permissionReceiver)
+        closeDevice()
+        unregisterReceiver(usbReceiver)
         super.onDestroy()
     }
 }
@@ -130,7 +204,7 @@ private fun PocketSdrScreen(usbStatus: String, deviceName: String, onRefresh: ()
                 Card(colors = CardDefaults.cardColors(containerColor = panel), shape = RoundedCornerShape(18.dp)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("RECEIVER CONTROLS", color = cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                        Text("Tuning and live demodulation will be enabled after the USB tuner driver is integrated.", color = Color(0xFFABB9C9), fontSize = 13.sp)
+                        Text("USB access is established. Native tuning, IQ capture and live DSP are the next development stage.", color = Color(0xFFABB9C9), fontSize = 13.sp)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf("AM", "NFM", "WFM", "USB").forEach {
                                 AssistChip(onClick = {}, label = { Text(it) }, enabled = false)
@@ -139,7 +213,7 @@ private fun PocketSdrScreen(usbStatus: String, deviceName: String, onRefresh: ()
                     }
                 }
                 Spacer(Modifier.weight(1f))
-                Text("POCKETSDR  •  EARLY DEVELOPMENT BUILD", color = Color(0xFF64748B), fontSize = 10.sp, letterSpacing = 1.sp)
+                Text("POCKETSDR  •  USB DRIVER INTEGRATION", color = Color(0xFF64748B), fontSize = 10.sp, letterSpacing = 1.sp)
             }
         }
     }
