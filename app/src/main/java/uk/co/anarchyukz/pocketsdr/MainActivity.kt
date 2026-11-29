@@ -20,6 +20,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.text.font.FontWeight
@@ -33,12 +34,20 @@ import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.ln
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 private const val REALTEK_VENDOR_ID = 0x0BDA
 private val RTL_SDR_PRODUCT_IDS = setOf(0x2832, 0x2838, 0x2831, 0x2833, 0x2837, 0x2848)
 private const val RTL_TCP_PORT = 1234
 private const val START_FREQUENCY_HZ = 100_000_000L
+private const val SAMPLE_RATE = 2_048_000L
+private const val FFT_SIZE = 1024
+private const val DISPLAY_BINS = 256
+private const val WATERFALL_ROWS = 72
 
 class MainActivity : ComponentActivity() {
     private lateinit var usbManager: UsbManager
@@ -49,6 +58,8 @@ class MainActivity : ComponentActivity() {
     private var usbStatus by mutableStateOf("Looking for RTL-SDR devices")
     private var deviceName by mutableStateOf("No SDR connected")
     private var iqBytes by mutableStateOf(0L)
+    private var spectrum by mutableStateOf(FloatArray(DISPLAY_BINS))
+    private var waterfall by mutableStateOf<List<FloatArray>>(emptyList())
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -59,6 +70,8 @@ class MainActivity : ComponentActivity() {
                     usbStatus = "SDR disconnected"
                     deviceName = "No SDR connected"
                     iqBytes = 0L
+                    spectrum = FloatArray(DISPLAY_BINS)
+                    waterfall = emptyList()
                 }
             }
         }
@@ -67,7 +80,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         usbManager = getSystemService(USB_SERVICE) as UsbManager
-
         val filter = IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED)
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(usbReceiver, filter, RECEIVER_NOT_EXPORTED)
@@ -81,6 +93,8 @@ class MainActivity : ComponentActivity() {
                 usbStatus = usbStatus,
                 deviceName = deviceName,
                 iqBytes = iqBytes,
+                spectrum = spectrum,
+                waterfall = waterfall,
                 onRefresh = { refreshDevices() },
                 onStop = { closeDevice() }
             )
@@ -99,7 +113,6 @@ class MainActivity : ComponentActivity() {
             deviceName = "Connect your Nano 3 using USB-C OTG"
             return
         }
-
         deviceName = rtl.productName ?: "RTL-SDR compatible receiver"
         if (activeDriver != null) return
         startDriver(rtl)
@@ -109,6 +122,8 @@ class MainActivity : ComponentActivity() {
         closeDevice()
         usbStatus = "Loading native RTL-SDR driver…"
         iqBytes = 0L
+        spectrum = FloatArray(DISPLAY_BINS)
+        waterfall = emptyList()
 
         if (!RtlSdrDeviceProvider().loadNativeLibraries()) {
             usbStatus = "Could not load the native RTL-SDR driver"
@@ -137,9 +152,8 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             })
-
             val arguments = SdrTcpArguments.fromString(
-                "-a 127.0.0.1 -p $RTL_TCP_PORT -f $START_FREQUENCY_HZ -s 2048000 -g 24"
+                "-a 127.0.0.1 -p $RTL_TCP_PORT -f $START_FREQUENCY_HZ -s $SAMPLE_RATE -g 24"
             )
             usbStatus = "RTL-SDR detected — requesting USB access"
             driver.openAsync(arguments)
@@ -150,7 +164,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startIqStream(thisSession: Int) {
-        val running = AtomicBoolean(true)
         streamThread = Thread({
             try {
                 val socket = Socket()
@@ -163,22 +176,49 @@ class MainActivity : ComponentActivity() {
                 if (magic != "RTL0") throw IllegalStateException("Unexpected rtl_tcp handshake: $magic")
 
                 runOnUiThread {
-                    if (thisSession == sessionId) usbStatus = "Receiver streaming — tuned to 100.000 MHz"
+                    if (thisSession == sessionId) usbStatus = "Live spectrum — 100.000 MHz"
                 }
 
                 val buffer = ByteArray(64 * 1024)
+                val iSamples = FloatArray(FFT_SIZE)
+                val qSamples = FloatArray(FFT_SIZE)
+                var sampleIndex = 0
                 var total = 0L
-                while (running.get() && !socket.isClosed) {
+                var lastDisplayNanos = 0L
+
+                while (!socket.isClosed) {
                     val count = input.read(buffer)
                     if (count < 0) break
                     total += count
+
+                    var offset = 0
+                    while (offset + 1 < count) {
+                        iSamples[sampleIndex] = ((buffer[offset].toInt() and 0xFF) - 127.5f) / 127.5f
+                        qSamples[sampleIndex] = ((buffer[offset + 1].toInt() and 0xFF) - 127.5f) / 127.5f
+                        sampleIndex++
+                        offset += 2
+
+                        if (sampleIndex == FFT_SIZE) {
+                            val now = System.nanoTime()
+                            if (now - lastDisplayNanos >= 80_000_000L) {
+                                val bins = SpectrumMath.calculate(iSamples, qSamples)
+                                runOnUiThread {
+                                    if (thisSession == sessionId) {
+                                        spectrum = bins
+                                        waterfall = (waterfall + listOf(bins)).takeLast(WATERFALL_ROWS)
+                                    }
+                                }
+                                lastDisplayNanos = now
+                            }
+                            sampleIndex = 0
+                        }
+                    }
+
                     runOnUiThread {
                         if (thisSession == sessionId) iqBytes = total
                     }
                 }
-                if (thisSession == sessionId) {
-                    runOnUiThread { usbStatus = "IQ stream ended" }
-                }
+                if (thisSession == sessionId) runOnUiThread { usbStatus = "IQ stream ended" }
             } catch (error: Throwable) {
                 if (thisSession == sessionId && activeDriver != null) {
                     runOnUiThread {
@@ -186,8 +226,6 @@ class MainActivity : ComponentActivity() {
                             "IQ connection failed: ${error.message ?: error.javaClass.simpleName}"
                     }
                 }
-            } finally {
-                running.set(false)
             }
         }, "PocketSDR-IQ").apply { isDaemon = true; start() }
     }
@@ -208,11 +246,80 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private object SpectrumMath {
+    fun calculate(iSamples: FloatArray, qSamples: FloatArray): FloatArray {
+        val real = FloatArray(FFT_SIZE)
+        val imag = FloatArray(FFT_SIZE)
+        for (i in 0 until FFT_SIZE) {
+            val window = 0.5f - 0.5f * cos((2.0 * PI * i / (FFT_SIZE - 1)).toFloat())
+            real[i] = iSamples[i] * window
+            imag[i] = qSamples[i] * window
+        }
+
+        var j = 0
+        for (i in 1 until FFT_SIZE) {
+            var bit = FFT_SIZE shr 1
+            while ((j and bit) != 0) {
+                j = j xor bit
+                bit = bit shr 1
+            }
+            j = j xor bit
+            if (i < j) {
+                val tr = real[i]; real[i] = real[j]; real[j] = tr
+                val ti = imag[i]; imag[i] = imag[j]; imag[j] = ti
+            }
+        }
+
+        var length = 2
+        while (length <= FFT_SIZE) {
+            val angle = -2.0 * PI / length
+            val stepReal = cos(angle).toFloat()
+            val stepImag = sin(angle).toFloat()
+            var start = 0
+            while (start < FFT_SIZE) {
+                var wr = 1f
+                var wi = 0f
+                for (k in 0 until length / 2) {
+                    val even = start + k
+                    val odd = even + length / 2
+                    val tr = wr * real[odd] - wi * imag[odd]
+                    val ti = wr * imag[odd] + wi * real[odd]
+                    real[odd] = real[even] - tr
+                    imag[odd] = imag[even] - ti
+                    real[even] += tr
+                    imag[even] += ti
+                    val nextWr = wr * stepReal - wi * stepImag
+                    wi = wr * stepImag + wi * stepReal
+                    wr = nextWr
+                }
+                start += length
+            }
+            length = length shl 1
+        }
+
+        val output = FloatArray(DISPLAY_BINS)
+        val binsPerPixel = FFT_SIZE / DISPLAY_BINS
+        for (pixel in 0 until DISPLAY_BINS) {
+            var peak = -120f
+            for (sub in 0 until binsPerPixel) {
+                val shifted = (pixel * binsPerPixel + sub + FFT_SIZE / 2) % FFT_SIZE
+                val magnitude = sqrt(real[shifted] * real[shifted] + imag[shifted] * imag[shifted]) / FFT_SIZE
+                val db = (20.0 * ln(magnitude.toDouble() + 1.0e-9) / ln(10.0)).toFloat()
+                if (db > peak) peak = db
+            }
+            output[pixel] = ((peak + 90f) / 80f).coerceIn(0f, 1f)
+        }
+        return output
+    }
+}
+
 @Composable
 private fun PocketSdrScreen(
     usbStatus: String,
     deviceName: String,
     iqBytes: Long,
+    spectrum: FloatArray,
+    waterfall: List<FloatArray>,
     onRefresh: () -> Unit,
     onStop: () -> Unit
 ) {
@@ -224,7 +331,10 @@ private fun PocketSdrScreen(
         onBackground = Color(0xFFEAF1FA), onSurface = Color(0xFFEAF1FA)
     )) {
         Surface(Modifier.fillMaxSize(), color = bg) {
-            Column(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Column(
+                Modifier.fillMaxSize().padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("POCKETSDR", color = cyan, fontSize = 13.sp, fontWeight = FontWeight.Bold, letterSpacing = 3.sp)
@@ -233,40 +343,48 @@ private fun PocketSdrScreen(
                     Icon(Icons.Default.Usb, contentDescription = "USB", tint = cyan, modifier = Modifier.size(30.dp))
                 }
                 Card(colors = CardDefaults.cardColors(containerColor = panel), shape = RoundedCornerShape(18.dp)) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
                         Text("RECEIVER", color = cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                        Text(deviceName, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                        Text(usbStatus, color = Color(0xFFABB9C9), fontSize = 13.sp)
+                        Text(deviceName, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        Text(usbStatus, color = Color(0xFFABB9C9), fontSize = 12.sp)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = onRefresh, modifier = Modifier.weight(1f)) { Text("Refresh") }
                             OutlinedButton(onClick = onStop, modifier = Modifier.weight(1f)) { Text("Stop") }
                         }
                     }
                 }
-                Card(colors = CardDefaults.cardColors(containerColor = panel), shape = RoundedCornerShape(18.dp)) {
-                    Column(Modifier.padding(16.dp)) {
-                        Text("SPECTRUM", color = cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                        Text(if (iqBytes > 0) "Live IQ data received" else "Waiting for IQ data", fontSize = 16.sp, modifier = Modifier.padding(top = 6.dp))
-                        SpectrumPlaceholder(Modifier.fillMaxWidth().height(170.dp))
+                Card(
+                    modifier = Modifier.weight(1f, fill = false),
+                    colors = CardDefaults.cardColors(containerColor = panel),
+                    shape = RoundedCornerShape(18.dp)
+                ) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text("LIVE SPECTRUM", color = cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                        Text("Real-time FFT • 2.048 MS/s", color = Color(0xFFABB9C9), fontSize = 12.sp)
+                        SpectrumPlot(spectrum, Modifier.fillMaxWidth().height(150.dp))
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("100.000 MHz", color = Color.Gray, fontSize = 10.sp)
-                            Text("${iqBytes / 1024} KiB received", color = cyan, fontSize = 10.sp)
-                            Text("2.048 MS/s", color = Color.Gray, fontSize = 10.sp)
+                            Text("98.976", color = Color.Gray, fontSize = 10.sp)
+                            Text("100.000 MHz", color = cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Text("101.024", color = Color.Gray, fontSize = 10.sp)
+                        }
+                        Text("WATERFALL", color = cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                        WaterfallPlot(waterfall, Modifier.fillMaxWidth().height(125.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("Older", color = Color.Gray, fontSize = 10.sp)
+                            Text("Live", color = Color.Gray, fontSize = 10.sp)
                         }
                     }
                 }
                 Card(colors = CardDefaults.cardColors(containerColor = panel), shape = RoundedCornerShape(18.dp)) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("RECEIVER CONTROLS", color = cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                        Text("Native RTL-SDR driver, tuner setup and the rtl_tcp IQ connection are being brought online. Frequency and demodulation controls come next.", color = Color(0xFFABB9C9), fontSize = 13.sp)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf("AM", "NFM", "WFM", "USB").forEach {
-                                AssistChip(onClick = {}, label = { Text(it) }, enabled = false)
-                            }
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("SIGNAL DATA", color = cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("IQ received", color = Color(0xFFABB9C9), fontSize = 12.sp)
+                            Text("${iqBytes / 1024} KiB", color = cyan, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                         }
+                        Text("Centre 100.000 MHz  •  Span 2.048 MHz", color = Color(0xFFABB9C9), fontSize = 11.sp)
                     }
                 }
-                Spacer(Modifier.weight(1f))
                 Text("POCKETSDR  •  NATIVE RTL-SDR", color = Color(0xFF64748B), fontSize = 10.sp, letterSpacing = 1.sp)
             }
         }
@@ -274,8 +392,8 @@ private fun PocketSdrScreen(
 }
 
 @Composable
-private fun SpectrumPlaceholder(modifier: Modifier = Modifier) {
-    Canvas(modifier.padding(vertical = 12.dp)) {
+private fun SpectrumPlot(values: FloatArray, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
         val grid = Color(0xFF263747)
         for (i in 0..4) {
             val y = size.height * i / 4f
@@ -285,21 +403,51 @@ private fun SpectrumPlaceholder(modifier: Modifier = Modifier) {
             val x = size.width * i / 8f
             drawLine(grid, Offset(x, 0f), Offset(x, size.height), 1f)
         }
-        val path = Path().apply {
-            moveTo(0f, size.height * .78f)
-            lineTo(size.width * .12f, size.height * .74f)
-            lineTo(size.width * .2f, size.height * .76f)
-            lineTo(size.width * .28f, size.height * .7f)
-            lineTo(size.width * .34f, size.height * .73f)
-            lineTo(size.width * .39f, size.height * .25f)
-            lineTo(size.width * .42f, size.height * .72f)
-            lineTo(size.width * .58f, size.height * .75f)
-            lineTo(size.width * .67f, size.height * .68f)
-            lineTo(size.width * .72f, size.height * .72f)
-            lineTo(size.width * .78f, size.height * .12f)
-            lineTo(size.width * .81f, size.height * .72f)
-            lineTo(size.width, size.height * .76f)
+        if (values.isEmpty()) return@Canvas
+        val path = Path()
+        values.forEachIndexed { index, value ->
+            val x = size.width * index / (values.size - 1).coerceAtLeast(1)
+            val y = size.height * (1f - value)
+            if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
         }
-        drawPath(path, Color(0xFF36D6D0), style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.5f))
+        drawPath(path, Color(0xFF36D6D0), style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f))
+    }
+}
+
+@Composable
+private fun WaterfallPlot(rows: List<FloatArray>, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        drawRect(Color(0xFF07111D))
+        if (rows.isEmpty()) return@Canvas
+        val rowHeight = size.height / WATERFALL_ROWS
+        val columnWidth = size.width / DISPLAY_BINS
+        rows.forEachIndexed { rowIndex, bins ->
+            val y = size.height - (rowIndex + 1) * rowHeight
+            bins.forEachIndexed { binIndex, intensity ->
+                val level = intensity.coerceIn(0f, 1f)
+                val color = when {
+                    level < 0.35f -> Color(
+                        red = 0.02f + level * 0.10f,
+                        green = 0.05f + level * 0.35f,
+                        blue = 0.12f + level * 0.85f
+                    )
+                    level < 0.7f -> Color(
+                        red = 0.02f + (level - 0.35f) * 1.5f,
+                        green = 0.18f + (level - 0.35f) * 1.6f,
+                        blue = 0.42f + (level - 0.35f) * 0.4f
+                    )
+                    else -> Color(
+                        red = 0.55f + (level - 0.7f) * 1.5f,
+                        green = 0.74f + (level - 0.7f) * 0.8f,
+                        blue = 0.56f - (level - 0.7f) * 1.2f
+                    )
+                }
+                drawRect(
+                    color = color,
+                    topLeft = Offset(binIndex * columnWidth, y),
+                    size = Size(columnWidth + 0.5f, rowHeight + 0.5f)
+                )
+            }
+        }
     }
 }
