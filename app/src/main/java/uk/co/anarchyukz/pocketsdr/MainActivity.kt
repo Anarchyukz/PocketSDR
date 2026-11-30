@@ -16,6 +16,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material3.*
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,6 +60,7 @@ class MainActivity : ComponentActivity() {
     private var usbStatus by mutableStateOf("Looking for RTL-SDR devices")
     private var deviceName by mutableStateOf("No SDR connected")
     private var iqBytes by mutableStateOf(0L)
+    private var centreFrequencyHz by mutableStateOf(START_FREQUENCY_HZ)
     private var spectrum by mutableStateOf(FloatArray(DISPLAY_BINS))
     private var waterfall by mutableStateOf<List<FloatArray>>(emptyList())
 
@@ -95,8 +98,10 @@ class MainActivity : ComponentActivity() {
                 iqBytes = iqBytes,
                 spectrum = spectrum,
                 waterfall = waterfall,
+                centreFrequencyHz = centreFrequencyHz,
                 onRefresh = { refreshDevices() },
-                onStop = { closeDevice() }
+                onStop = { closeDevice() },
+                onTune = { frequencyHz -> tuneFrequency(frequencyHz) }
             )
         }
         refreshDevices()
@@ -122,6 +127,7 @@ class MainActivity : ComponentActivity() {
         closeDevice()
         usbStatus = "Loading native RTL-SDR driver…"
         iqBytes = 0L
+        centreFrequencyHz = START_FREQUENCY_HZ
         spectrum = FloatArray(DISPLAY_BINS)
         waterfall = emptyList()
 
@@ -230,6 +236,36 @@ class MainActivity : ComponentActivity() {
         }, "PocketSDR-IQ").apply { isDaemon = true; start() }
     }
 
+    private fun tuneFrequency(frequencyHz: Long) {
+        if (frequencyHz !in 24_000_000L..1_766_000_000L) {
+            usbStatus = "Frequency outside supported tuner range (24–1766 MHz)"
+            return
+        }
+        val socket = tcpSocket
+        if (socket == null || socket.isClosed || !socket.isConnected) {
+            usbStatus = "Wait for the IQ stream before tuning"
+            return
+        }
+        try {
+            // rtl_tcp command 0x01 sets tuner frequency; value is unsigned big-endian Hz.
+            val command = byteArrayOf(
+                0x01,
+                (frequencyHz shr 24).toByte(),
+                (frequencyHz shr 16).toByte(),
+                (frequencyHz shr 8).toByte(),
+                frequencyHz.toByte()
+            )
+            synchronized(socket) {
+                socket.getOutputStream().write(command)
+                socket.getOutputStream().flush()
+            }
+            centreFrequencyHz = frequencyHz
+            usbStatus = "Tuned to %.3f MHz".format(java.util.Locale.US, frequencyHz / 1_000_000.0)
+        } catch (error: Exception) {
+            usbStatus = "Tune failed: ${error.message ?: error.javaClass.simpleName}"
+        }
+    }
+
     private fun closeDevice() {
         sessionId++
         try { tcpSocket?.close() } catch (_: Exception) {}
@@ -320,12 +356,16 @@ private fun PocketSdrScreen(
     iqBytes: Long,
     spectrum: FloatArray,
     waterfall: List<FloatArray>,
+    centreFrequencyHz: Long,
     onRefresh: () -> Unit,
-    onStop: () -> Unit
+    onStop: () -> Unit,
+    onTune: (Long) -> Unit
 ) {
     val bg = Color(0xFF090D14)
     val panel = Color(0xFF141C28)
     val cyan = Color(0xFF36D6D0)
+    var frequencyInput by remember { mutableStateOf("%.3f".format(java.util.Locale.US, centreFrequencyHz / 1_000_000.0)) }
+    LaunchedEffect(centreFrequencyHz) { frequencyInput = "%.3f".format(java.util.Locale.US, centreFrequencyHz / 1_000_000.0) }
     MaterialTheme(colorScheme = darkColorScheme(
         primary = cyan, background = bg, surface = panel,
         onBackground = Color(0xFFEAF1FA), onSurface = Color(0xFFEAF1FA)
@@ -361,11 +401,30 @@ private fun PocketSdrScreen(
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Text("LIVE SPECTRUM", color = cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
                         Text("Real-time FFT • 2.048 MS/s", color = Color(0xFFABB9C9), fontSize = 12.sp)
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = frequencyInput,
+                                onValueChange = { frequencyInput = it },
+                                modifier = Modifier.weight(1f),
+                                label = { Text("Tune frequency (MHz)") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                            )
+                            Button(onClick = {
+                                frequencyInput.toDoubleOrNull()?.let { mhz ->
+                                    onTune((mhz * 1_000_000.0).toLong())
+                                }
+                            }) { Text("Tune") }
+                        }
                         SpectrumPlot(spectrum, Modifier.fillMaxWidth().height(150.dp))
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("98.976", color = Color.Gray, fontSize = 10.sp)
-                            Text("100.000 MHz", color = cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            Text("101.024", color = Color.Gray, fontSize = 10.sp)
+                            Text("%.3f".format(java.util.Locale.US, (centreFrequencyHz - SAMPLE_RATE / 2) / 1_000_000.0), color = Color.Gray, fontSize = 10.sp)
+                            Text("%.3f MHz".format(java.util.Locale.US, centreFrequencyHz / 1_000_000.0), color = cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Text("%.3f".format(java.util.Locale.US, (centreFrequencyHz + SAMPLE_RATE / 2) / 1_000_000.0), color = Color.Gray, fontSize = 10.sp)
                         }
                         Text("WATERFALL", color = cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
                         WaterfallPlot(waterfall, Modifier.fillMaxWidth().height(125.dp))
@@ -382,7 +441,7 @@ private fun PocketSdrScreen(
                             Text("IQ received", color = Color(0xFFABB9C9), fontSize = 12.sp)
                             Text("${iqBytes / 1024} KiB", color = cyan, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                         }
-                        Text("Centre 100.000 MHz  •  Span 2.048 MHz", color = Color(0xFFABB9C9), fontSize = 11.sp)
+                        Text("Centre %.3f MHz  •  Span 2.048 MHz".format(java.util.Locale.US, centreFrequencyHz / 1_000_000.0), color = Color(0xFFABB9C9), fontSize = 11.sp)
                     }
                 }
                 Text("POCKETSDR  •  NATIVE RTL-SDR", color = Color(0xFF64748B), fontSize = 10.sp, letterSpacing = 1.sp)
