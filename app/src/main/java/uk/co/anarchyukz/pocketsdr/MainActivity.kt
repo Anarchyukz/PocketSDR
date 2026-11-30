@@ -1,6 +1,9 @@
 package uk.co.anarchyukz.pocketsdr
 
 import android.content.BroadcastReceiver
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -50,6 +53,7 @@ private const val SAMPLE_RATE = 2_048_000L
 private const val FFT_SIZE = 1024
 private const val DISPLAY_BINS = 256
 private const val WATERFALL_ROWS = 72
+private const val AUDIO_RATE = 48_000
 
 class MainActivity : ComponentActivity() {
     private lateinit var usbManager: UsbManager
@@ -61,6 +65,9 @@ class MainActivity : ComponentActivity() {
     private var deviceName by mutableStateOf("No SDR connected")
     private var iqBytes by mutableStateOf(0L)
     private var centreFrequencyHz by mutableStateOf(START_FREQUENCY_HZ)
+    private var audioEnabled by mutableStateOf(false)
+    @Volatile private var audioTrack: AudioTrack? = null
+    private val fmAudioProcessor = FmAudioProcessor()
     private var spectrum by mutableStateOf(FloatArray(DISPLAY_BINS))
     private var waterfall by mutableStateOf<List<FloatArray>>(emptyList())
 
@@ -99,9 +106,11 @@ class MainActivity : ComponentActivity() {
                 spectrum = spectrum,
                 waterfall = waterfall,
                 centreFrequencyHz = centreFrequencyHz,
+                audioEnabled = audioEnabled,
                 onRefresh = { refreshDevices() },
                 onStop = { closeDevice() },
-                onTune = { frequencyHz -> tuneFrequency(frequencyHz) }
+                onTune = { frequencyHz -> tuneFrequency(frequencyHz) },
+                onAudioToggle = { toggleAudio() }
             )
         }
         refreshDevices()
@@ -130,6 +139,7 @@ class MainActivity : ComponentActivity() {
         centreFrequencyHz = START_FREQUENCY_HZ
         spectrum = FloatArray(DISPLAY_BINS)
         waterfall = emptyList()
+        fmAudioProcessor.reset()
 
         if (!RtlSdrDeviceProvider().loadNativeLibraries()) {
             usbStatus = "Could not load the native RTL-SDR driver"
@@ -199,8 +209,17 @@ class MainActivity : ComponentActivity() {
 
                     var offset = 0
                     while (offset + 1 < count) {
-                        iSamples[sampleIndex] = ((buffer[offset].toInt() and 0xFF) - 127.5f) / 127.5f
-                        qSamples[sampleIndex] = ((buffer[offset + 1].toInt() and 0xFF) - 127.5f) / 127.5f
+                        val iValue = ((buffer[offset].toInt() and 0xFF) - 127.5f) / 127.5f
+                        val qValue = ((buffer[offset + 1].toInt() and 0xFF) - 127.5f) / 127.5f
+                        iSamples[sampleIndex] = iValue
+                        qSamples[sampleIndex] = qValue
+                        if (audioEnabled) {
+                            val track = audioTrack
+                            if (track != null && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                                val pcm = fmAudioProcessor.process(iValue, qValue)
+                                if (pcm != null) track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+                            }
+                        }
                         sampleIndex++
                         offset += 2
 
@@ -280,6 +299,35 @@ class MainActivity : ComponentActivity() {
         }, "PocketSDR-Tune").apply { isDaemon = true; start() }
     }
 
+    private fun toggleAudio() {
+        if (audioEnabled) {
+            audioEnabled = false
+            try { audioTrack?.pause(); audioTrack?.flush(); audioTrack?.release() } catch (_: Exception) {}
+            audioTrack = null
+            usbStatus = "FM audio stopped"
+            return
+        }
+        try {
+            val minBuffer = AudioTrack.getMinBufferSize(AUDIO_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            if (minBuffer <= 0) throw IllegalStateException("Android audio output unavailable")
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(AUDIO_RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                .setBufferSizeInBytes(maxOf(minBuffer, 8192))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+            track.play()
+            audioTrack = track
+            fmAudioProcessor.reset()
+            audioEnabled = true
+            usbStatus = "FM audio playing — tune to a broadcast FM station"
+        } catch (error: Exception) {
+            audioEnabled = false
+            audioTrack = null
+            usbStatus = "Audio start failed: ${error.message ?: error.javaClass.simpleName}"
+        }
+    }
+
     private fun closeDevice() {
         sessionId++
         try { tcpSocket?.close() } catch (_: Exception) {}
@@ -287,12 +335,53 @@ class MainActivity : ComponentActivity() {
         streamThread = null
         activeDriver?.close()
         activeDriver = null
+        audioEnabled = false
+        try { audioTrack?.pause(); audioTrack?.release() } catch (_: Exception) {}
+        audioTrack = null
     }
 
     override fun onDestroy() {
         closeDevice()
         unregisterReceiver(usbReceiver)
         super.onDestroy()
+    }
+}
+
+private class FmAudioProcessor {
+    private var previousI = 0f
+    private var previousQ = 0f
+    private var hasPrevious = false
+    private val averageWindow = FloatArray(43)
+    private var windowIndex = 0
+    private var windowCount = 0
+    private var windowSum = 0f
+    private var samplePhase = 0
+    private var deemphasis = 0f
+    private val deemphasisAlpha = kotlin.math.exp(-1.0 / (AUDIO_RATE * 75.0e-6)).toFloat()
+
+    fun reset() {
+        previousI = 0f; previousQ = 0f; hasPrevious = false
+        averageWindow.fill(0f); windowIndex = 0; windowCount = 0; windowSum = 0f
+        samplePhase = 0; deemphasis = 0f
+    }
+
+    fun process(i: Float, q: Float): ShortArray? {
+        if (!hasPrevious) { previousI = i; previousQ = q; hasPrevious = true; return null }
+        val cross = previousI * q - previousQ * i
+        val dot = previousI * i + previousQ * q
+        previousI = i; previousQ = q
+        val discriminator = kotlin.math.atan2(cross, dot).toFloat() / Math.PI.toFloat()
+        windowSum -= averageWindow[windowIndex]
+        averageWindow[windowIndex] = discriminator
+        windowSum += discriminator
+        windowIndex = (windowIndex + 1) % averageWindow.size
+        if (windowCount < averageWindow.size) windowCount++
+        samplePhase += AUDIO_RATE
+        if (samplePhase < SAMPLE_RATE) return null
+        samplePhase -= SAMPLE_RATE
+        val filtered = windowSum / windowCount.coerceAtLeast(1)
+        deemphasis = (1f - deemphasisAlpha) * filtered + deemphasisAlpha * deemphasis
+        return shortArrayOf((deemphasis * 28000f).toInt().coerceIn(-32768, 32767).toShort())
     }
 }
 
@@ -371,9 +460,11 @@ private fun PocketSdrScreen(
     spectrum: FloatArray,
     waterfall: List<FloatArray>,
     centreFrequencyHz: Long,
+    audioEnabled: Boolean,
     onRefresh: () -> Unit,
     onStop: () -> Unit,
-    onTune: (Long) -> Unit
+    onTune: (Long) -> Unit,
+    onAudioToggle: () -> Unit
 ) {
     val bg = Color(0xFF090D14)
     val panel = Color(0xFF141C28)
@@ -415,6 +506,7 @@ private fun PocketSdrScreen(
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Text("LIVE SPECTRUM", color = cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
                         Text("Real-time FFT • 2.048 MS/s", color = Color(0xFFABB9C9), fontSize = 12.sp)
+                        Button(onClick = onAudioToggle, modifier = Modifier.fillMaxWidth()) { Text(if (audioEnabled) "Stop audio" else "Play FM audio") }
                         Row(
                             Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
