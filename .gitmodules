@@ -1,0 +1,3 @@
+[submodule "third_party/rtl_tcp_andro"]
+    path = third_party/rtl_tcp_andro
+    url = https://github.com/signalwareltd/rtl_tcp_andro-.git
