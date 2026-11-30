@@ -246,24 +246,38 @@ class MainActivity : ComponentActivity() {
             usbStatus = "Wait for the IQ stream before tuning"
             return
         }
-        try {
-            // rtl_tcp command 0x01 sets tuner frequency; value is unsigned big-endian Hz.
-            val command = byteArrayOf(
-                0x01,
-                (frequencyHz shr 24).toByte(),
-                (frequencyHz shr 16).toByte(),
-                (frequencyHz shr 8).toByte(),
-                frequencyHz.toByte()
-            )
-            synchronized(socket) {
-                socket.getOutputStream().write(command)
-                socket.getOutputStream().flush()
+
+        // Socket operations must never run on Android's UI thread.
+        usbStatus = "Tuning…"
+        Thread({
+            try {
+                val command = byteArrayOf(
+                    0x01,
+                    (frequencyHz shr 24).toByte(),
+                    (frequencyHz shr 16).toByte(),
+                    (frequencyHz shr 8).toByte(),
+                    frequencyHz.toByte()
+                )
+                synchronized(socket) {
+                    socket.getOutputStream().write(command)
+                    socket.getOutputStream().flush()
+                }
+                runOnUiThread {
+                    if (tcpSocket === socket && !socket.isClosed) {
+                        centreFrequencyHz = frequencyHz
+                        usbStatus = "Tuned to %.3f MHz".format(
+                            java.util.Locale.US, frequencyHz / 1_000_000.0
+                        )
+                    }
+                }
+            } catch (error: Exception) {
+                runOnUiThread {
+                    if (tcpSocket === socket) {
+                        usbStatus = "Tune failed: ${error.message ?: error.javaClass.simpleName}"
+                    }
+                }
             }
-            centreFrequencyHz = frequencyHz
-            usbStatus = "Tuned to %.3f MHz".format(java.util.Locale.US, frequencyHz / 1_000_000.0)
-        } catch (error: Exception) {
-            usbStatus = "Tune failed: ${error.message ?: error.javaClass.simpleName}"
-        }
+        }, "PocketSDR-Tune").apply { isDaemon = true; start() }
     }
 
     private fun closeDevice() {
