@@ -390,8 +390,8 @@ private class FmAudioProcessor {
         windowIndex = (windowIndex + 1) % averageWindow.size
         if (windowCount < averageWindow.size) windowCount++
         samplePhase += AUDIO_RATE
-        if (samplePhase < SAMPLE_RATE) return -1
-        samplePhase -= SAMPLE_RATE
+        if (samplePhase < SAMPLE_RATE.toInt()) return -1
+        samplePhase -= SAMPLE_RATE.toInt()
         val filtered = windowSum / windowCount.coerceAtLeast(1)
         deemphasis = (1f - deemphasisAlpha) * filtered + deemphasisAlpha * deemphasis
         return (deemphasis * 28000f).toInt().coerceIn(-32768, 32767)
