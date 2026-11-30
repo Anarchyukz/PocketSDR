@@ -201,6 +201,8 @@ class MainActivity : ComponentActivity() {
                 var sampleIndex = 0
                 var total = 0L
                 var lastDisplayNanos = 0L
+                val audioPcm = ShortArray(1024)
+                var audioPcmCount = 0
 
                 while (!socket.isClosed) {
                     val count = input.read(buffer)
@@ -217,7 +219,13 @@ class MainActivity : ComponentActivity() {
                             val track = audioTrack
                             if (track != null && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
                                 val pcm = fmAudioProcessor.process(iValue, qValue)
-                                if (pcm != null) track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+                                if (pcm >= 0) {
+                                    audioPcm[audioPcmCount++] = pcm.toShort()
+                                    if (audioPcmCount == audioPcm.size) {
+                                        track.write(audioPcm, 0, audioPcmCount, AudioTrack.WRITE_BLOCKING)
+                                        audioPcmCount = 0
+                                    }
+                                }
                             }
                         }
                         sampleIndex++
@@ -239,6 +247,11 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    val track = audioTrack
+                    if (audioEnabled && track != null && track.playState == AudioTrack.PLAYSTATE_PLAYING && audioPcmCount > 0) {
+                        track.write(audioPcm, 0, audioPcmCount, AudioTrack.WRITE_BLOCKING)
+                        audioPcmCount = 0
+                    }
                     runOnUiThread {
                         if (thisSession == sessionId) iqBytes = total
                     }
@@ -365,8 +378,8 @@ private class FmAudioProcessor {
         samplePhase = 0; deemphasis = 0f
     }
 
-    fun process(i: Float, q: Float): ShortArray? {
-        if (!hasPrevious) { previousI = i; previousQ = q; hasPrevious = true; return null }
+    fun process(i: Float, q: Float): Int {
+        if (!hasPrevious) { previousI = i; previousQ = q; hasPrevious = true; return -1 }
         val cross = previousI * q - previousQ * i
         val dot = previousI * i + previousQ * q
         previousI = i; previousQ = q
@@ -377,11 +390,11 @@ private class FmAudioProcessor {
         windowIndex = (windowIndex + 1) % averageWindow.size
         if (windowCount < averageWindow.size) windowCount++
         samplePhase += AUDIO_RATE
-        if (samplePhase < SAMPLE_RATE) return null
+        if (samplePhase < SAMPLE_RATE) return -1
         samplePhase -= SAMPLE_RATE
         val filtered = windowSum / windowCount.coerceAtLeast(1)
         deemphasis = (1f - deemphasisAlpha) * filtered + deemphasisAlpha * deemphasis
-        return shortArrayOf((deemphasis * 28000f).toInt().coerceIn(-32768, 32767).toShort())
+        return (deemphasis * 28000f).toInt().coerceIn(-32768, 32767)
     }
 }
 
